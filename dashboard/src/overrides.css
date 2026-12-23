@@ -1,0 +1,4 @@
+.run-picker{display:flex;align-items:center;gap:7px;color:#66757e;font:8px var(--mono);letter-spacing:.7px}
+.run-picker select{max-width:160px;border:1px solid #26343c;background:#12191e;color:#a9b9bf;border-radius:6px;padding:6px 8px;font:9px var(--mono)}
+.run-picker select:focus-visible{outline:1px solid #63dccc;outline-offset:2px}
+@media(max-width:650px){.run-picker{gap:3px}.run-picker>span{display:none}.run-picker select{max-width:92px;padding:6px 5px;font-size:8px}.top-actions{gap:6px}}

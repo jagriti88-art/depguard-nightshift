@@ -75,7 +75,7 @@ npm run dev -- --target "C:\NightShift\depguard-test" --watch --interval 15 --du
 4. For the optional one-shot Omega scan summary, configure the model ID and Gemini key in the current PowerShell session. Keep credentials out of source control and logs:
 
    ```powershell
-   $env:OMEGA_MODEL_ID = "gemini-2.5-flash"
+   $env:OMEGA_MODEL_ID = "gemini-3.5-flash-lite"
    $env:GEMINI_API_KEY = "<your Gemini API key>"
    ```
 
@@ -106,6 +106,28 @@ npm run dev -- --target "C:\NightShift\depguard-test" --watch --interval 10 --du
 ```
 
 `npm start` runs the compiled entry point after `npm run build`.
+
+## Live monitoring dashboard
+
+The React, Vite, and TypeScript dashboard is a read-only view of the selected project's persisted `runs` data. It does not start Scout, Fixer, Tirion, or Omega workflows. From the DepGuard repository root, start the local dashboard with:
+
+```powershell
+npm run dashboard
+```
+
+Open [http://127.0.0.1:4173](http://127.0.0.1:4173). The dashboard polls the local API every three seconds and also has a manual refresh button. It binds to loopback only. To type-check and build the dashboard assets, run `npm run build`; to build only its Vite assets, run `npm run dashboard:build`.
+
+### Dashboard API
+
+All endpoints are local, read-only `GET` requests. Responses use JSON and `Cache-Control: no-store`.
+
+| Endpoint | Data |
+| --- | --- |
+| `GET /api/dashboard?runId=<id>` | Overview and cycle metrics for one selected watch run, plus separate per-run history, activity, checkpoint state, and report index. Without `runId`, the saved current watch run is selected. |
+| `GET /api/reports/scout?runId=<id>` | Scout report saved in the selected run's latest workflow checkpoint. |
+| `GET /api/reports/fixer?runId=<id>&cycleId=<id>` | Fixer report saved in the selected run and cycle's workflow checkpoint. `cycleId` may be omitted to inspect the selected run's latest Fixer result. |
+
+The API reads watch JSONL logs, cycle reports, and checkpoint files directly from the repository's `runs` directory. Cycle counts deduplicate IDs within a run; historical runs are selectable and are not folded into the selected run's metrics. Partial JSONL lines and malformed report files are ignored. The dashboard displays unavailable values as empty/unknown, shows configured duration separately from measured run elapsed time, and reports checkpoint resume as unrecorded when the run evidence has no resume marker.
 
 ## Reports, checkpoints, and logs
 
