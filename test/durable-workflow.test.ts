@@ -59,6 +59,57 @@ test("restart resumes after interruption and skips the completed Scout step", as
   } finally { await rm(fixture.root, { recursive: true, force: true }); }
 });
 
+test("failed Fixer report is retried from the Scout checkpoint without rescanning", async () => {
+  const fixture = await setup();
+  try {
+    let scans = 0;
+    let fixes = 0;
+    const operations = {
+      scan: async () => {
+        scans++;
+        await writeFile(path.join(fixture.runs, "scout-report.json"), JSON.stringify(scoutReport));
+        return scoutReport;
+      },
+      fix: async () => {
+        fixes++;
+        return fixes === 1
+          ? { ...fixerReport, status: "failed" as const, reason: "first controlled install failed" }
+          : fixerReport;
+      },
+    };
+    const first = await runCheckpointedDepGuard(fixture.target, fixture.runs, operations);
+    assert.equal(first.fixer?.status, "failed");
+    const recovered = await runCheckpointedDepGuard(fixture.target, fixture.runs, operations);
+    assert.equal(scans, 1);
+    assert.equal(fixes, 2);
+    assert.equal(recovered.fixer?.status, "no_fixes_needed");
+  } finally { await rm(fixture.root, { recursive: true, force: true }); }
+});
+
+test("reports live agent progress and makes checkpoint-based Scout skipping visible", async () => {
+  const fixture = await setup();
+  try {
+    const progress: string[] = [];
+    const operations = {
+      scan: async (_path: string, onProgress?: (message: string) => void) => {
+        onProgress?.("npm outdated finished.");
+        await writeFile(path.join(fixture.runs, "scout-report.json"), JSON.stringify(scoutReport));
+        return scoutReport;
+      },
+      fix: async () => fixerReport,
+    };
+    await runCheckpointedDepGuard(fixture.target, fixture.runs, operations, { onProgress: (message) => progress.push(message) });
+    assert.ok(progress.includes("Scout started."));
+    assert.ok(progress.includes("Scout: npm outdated finished."));
+    assert.ok(progress.includes("Fixer started in an isolated temporary workspace."));
+    assert.ok(progress.some((message) => message.startsWith("Omega checkpoint persisted")));
+
+    const resumedProgress: string[] = [];
+    await runCheckpointedDepGuard(fixture.target, fixture.runs, operations, { onProgress: (message) => resumedProgress.push(message) });
+    assert.ok(resumedProgress.some((message) => message.includes("Scout is already complete and will be skipped")));
+  } finally { await rm(fixture.root, { recursive: true, force: true }); }
+});
+
 test("finished workflow skips every completed step on later startup", async () => {
   const fixture = await setup();
   try {

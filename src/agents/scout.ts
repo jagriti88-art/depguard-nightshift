@@ -68,7 +68,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export async function scanDependencies(projectPath: string): Promise<ScoutReport> {
+export async function scanDependencies(
+  projectPath: string,
+  onProgress?: (message: string) => void,
+): Promise<ScoutReport> {
   const resolvedProjectPath = path.resolve(projectPath);
   try {
     await access(path.join(resolvedProjectPath, "package.json"));
@@ -76,7 +79,9 @@ export async function scanDependencies(projectPath: string): Promise<ScoutReport
     throw new Error(`No package.json found in ${resolvedProjectPath}.`);
   }
 
+  onProgress?.("Running npm outdated --json.");
   const outdatedOutput = await runNpm(["outdated", "--json"], resolvedProjectPath);
+  onProgress?.("Running npm audit --json.");
   const auditOutput = await runNpm(["audit", "--json"], resolvedProjectPath);
   const outdatedRaw = parseJson<unknown>(outdatedOutput.stdout || "{}", "npm outdated");
   const auditRaw = parseJson<unknown>(auditOutput.stdout || "{}", "npm audit");
@@ -118,5 +123,6 @@ export async function scanDependencies(projectPath: string): Promise<ScoutReport
   const outputPath = path.join(resolvedProjectPath, "runs", "scout-report.json");
   await mkdir(path.dirname(outputPath), { recursive: true });
   await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  onProgress?.(`Scan report saved to ${outputPath}.`);
   return report;
 }

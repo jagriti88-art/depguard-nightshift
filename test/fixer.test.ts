@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile, cp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { configureScopedLifecycleAllowlist, installExactUpdates, npmChildEnvironment, runControlledFallback, tirionOutputShowsCommandFailure, validateAvailableScripts, verifyDependencyUpdates } from "../src/agents/fixer.js";
+import { configureScopedLifecycleAllowlist, evaluateFixerCompletion, installExactUpdates, npmChildEnvironment, preserveWorkspaceManifestSnapshots, restoreInvalidWorkspaceManifests, runControlledFallback, runTirionStreaming, tirionOutputShowsCommandFailure, validateAvailableScripts, verifyDependencyUpdates } from "../src/agents/fixer.js";
 import { npmInvocation } from "../src/npm-process.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -68,28 +68,153 @@ test("records Tirion EALLOWSCRIPTS as worker failure despite CLI exit zero", () 
   assert.equal(tirionOutputShowsCommandFailure(text, ""), true);
 });
 
+test("reports overall success when Tirion has tool errors but fallback and verification pass", () => {
+  const outcome = evaluateFixerCompletion({
+    tirionStatus: "failed",
+    fallbackInstallStatus: "succeeded",
+    verificationStatus: "succeeded",
+    validationPassed: true,
+  });
+  assert.deepEqual(outcome, {
+    status: "completed",
+    reason: "Tirion encountered tool errors, but controlled fallback installation and dependency verification succeeded.",
+  });
+});
+
+test("keeps overall status failed when controlled fallback installation fails", () => {
+  const outcome = evaluateFixerCompletion({
+    tirionStatus: "failed",
+    fallbackInstallStatus: "failed",
+    verificationStatus: "succeeded",
+    validationPassed: true,
+  });
+  assert.equal(outcome.status, "failed");
+});
+
+test("keeps overall status failed when strict verification fails", () => {
+  const outcome = evaluateFixerCompletion({
+    tirionStatus: "succeeded",
+    fallbackInstallStatus: "succeeded",
+    verificationStatus: "failed",
+    validationPassed: true,
+  });
+  assert.equal(outcome.status, "failed");
+});
+
+test("accepts a verified Tirion update without running fallback installation", () => {
+  const outcome = evaluateFixerCompletion({
+    tirionStatus: "succeeded",
+    verificationStatus: "succeeded",
+    validationPassed: true,
+  });
+  assert.deepEqual(outcome, {
+    status: "completed",
+    reason: "Tirion completed and dependency verification succeeded.",
+  });
+});
+
+test("forwards Tirion stdout and stderr lines while retaining complete output", async () => {
+  const lines: string[] = [];
+  let processFinished = false;
+  let resolveFirstLine!: () => void;
+  const firstLine = new Promise<void>((resolve) => { resolveFirstLine = resolve; });
+  const childScript = "process.stdout.write('worker started\\n'); process.stderr.write('npm warning\\n'); setTimeout(() => process.stdout.write('worker done'), 200);";
+  const execution = runTirionStreaming(process.execPath, ["-e", childScript], process.cwd(), (line) => {
+    lines.push(line);
+    if (line === "Tirion stdout: worker started") resolveFirstLine();
+  }, 5_000).then((result) => { processFinished = true; return result; });
+  await firstLine;
+  assert.equal(processFinished, false, "the worker's output should be forwarded before it exits");
+  const result = await execution;
+  assert.equal(result.exitCode, 0);
+  assert.match(result.stdout, /worker started/);
+  assert.match(result.stdout, /worker done/);
+  assert.match(result.stderr, /npm warning/);
+  assert.deepEqual(lines, ["Tirion stdout: worker started", "Tirion stderr: npm warning", "Tirion stdout: worker done"]);
+});
+
+test("restores malformed Tirion package.json and lockfile from isolated snapshots", async () => {
+  const dir = await fixture("4.17.20");
+  const snapshotDir = path.join(dir, "..", `${path.basename(dir)}-snapshots`);
+  try {
+    const snapshots = await preserveWorkspaceManifestSnapshots(dir, snapshotDir);
+    await writeFile(path.join(dir, "package.json"), '{ "dependencies": { lodash: , }');
+    await writeFile(path.join(dir, "package-lock.json"), "{ truncated");
+    const restored = await restoreInvalidWorkspaceManifests(dir, snapshots);
+    assert.deepEqual(restored, { packageJsonRestored: true, packageLockRestored: true });
+    assert.equal(JSON.parse(await readFile(path.join(dir, "package.json"), "utf8")).dependencies.lodash, "4.17.20");
+    assert.equal(JSON.parse(await readFile(path.join(dir, "package-lock.json"), "utf8")).packages["node_modules/lodash"].version, "4.17.20");
+    assert.equal(JSON.parse(await readFile(path.join(snapshotDir, "package.json"), "utf8")).dependencies.lodash, "4.17.20");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(snapshotDir, { recursive: true, force: true });
+  }
+});
+
+test("fallback refuses malformed manifests before invoking npm", async () => {
+  const dir = await fixture("4.17.20");
+  try {
+    await writeFile(path.join(dir, "package.json"), "{ invalid");
+    let installs = 0;
+    const result = await runControlledFallback(dir, report, async () => { installs++; });
+    assert.equal(installs, 0);
+    assert.equal(result.installStatus, "failed");
+    assert.match(result.error ?? "", /package.json/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("sanitizes npm allow-scripts environment variables for worker and install children", () => {
+  const cleaned = npmChildEnvironment({ npm_config_allow_scripts: "lodash", NPM_CONFIG_ALLOW_SCRIPTS: "left-pad", SAFE_VALUE: "kept" });
+  assert.equal(cleaned.npm_config_allow_scripts, undefined);
+  assert.equal(cleaned.NPM_CONFIG_ALLOW_SCRIPTS, undefined);
+  assert.equal(cleaned.SAFE_VALUE, "kept");
+});
+
+test("does not pass project-scoped npm allow-scripts env into Tirion", async () => {
+  const output: string[] = [];
+  const result = await runTirionStreaming(
+    process.execPath,
+    ["-e", "process.stdout.write(String(process.env.npm_config_allow_scripts ?? 'unset'))"],
+    process.cwd(),
+    (line) => output.push(line),
+    5_000,
+    { ...process.env, npm_config_allow_scripts: "untrusted-cli-policy" },
+  );
+  assert.equal(result.stdout, "unset");
+  assert.deepEqual(output, ["Tirion stdout: unset"]);
+});
+
 test("controlled fallback succeeds only after install and verification succeed", async () => {
-  const result = await runControlledFallback("isolated-copy", report,
-    async () => undefined,
-    async () => ({ lodash: { packageJson: "4.18.1", lockfile: "4.18.1", installed: "4.18.1" } }));
-  assert.equal(result.installStatus, "succeeded");
-  assert.equal(result.verifiedVersions?.lodash.installed, "4.18.1");
+  const dir = await fixture("4.17.20");
+  try {
+    const result = await runControlledFallback(dir, report,
+      async () => undefined,
+      async () => ({ lodash: { packageJson: "4.18.1", lockfile: "4.18.1", installed: "4.18.1" } }));
+    assert.equal(result.installStatus, "succeeded");
+    assert.equal(result.verifiedVersions?.lodash.installed, "4.18.1");
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("controlled fallback failure is reported separately", async () => {
-  const result = await runControlledFallback("isolated-copy", report,
-    async () => { throw new Error("npm install exit 1"); },
-    async () => { throw new Error("should not verify"); });
-  assert.deepEqual(result, { installStatus: "failed", error: "npm install exit 1" });
+  const dir = await fixture("4.17.20");
+  try {
+    const result = await runControlledFallback(dir, report,
+      async () => { throw new Error("npm install exit 1"); },
+      async () => { throw new Error("should not verify"); });
+    assert.deepEqual(result, { installStatus: "failed", error: "npm install exit 1" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("fallback install success with version mismatch remains unverified", async () => {
-  const result = await runControlledFallback("isolated-copy", report,
-    async () => undefined,
-    async () => { throw new Error("lockfile=4.17.20 expected=4.18.1"); });
-  assert.equal(result.installStatus, "succeeded");
-  assert.equal(result.verifiedVersions, undefined);
-  assert.match(result.error ?? "", /Version verification failed/);
+  const dir = await fixture("4.17.20");
+  try {
+    const result = await runControlledFallback(dir, report,
+      async () => undefined,
+      async () => { throw new Error("lockfile=4.17.20 expected=4.18.1"); });
+    assert.equal(result.installStatus, "succeeded");
+    assert.equal(result.verifiedVersions, undefined);
+    assert.match(result.error ?? "", /Version verification failed/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("isolated update leaves the original project unchanged", async () => {

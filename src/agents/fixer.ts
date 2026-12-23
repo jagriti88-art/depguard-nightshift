@@ -1,5 +1,5 @@
-import { execFile } from "node:child_process";
-import { access, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { access, cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -69,7 +69,11 @@ async function locateTirion(): Promise<string> {
   throw new Error("Tirion executable not found. Set TIRION_PATH to tirion.exe or add its folder to PATH.");
 }
 
-export async function runFixer(projectPath: string, scoutReport: ScoutReport): Promise<FixerReport> {
+export async function runFixer(
+  projectPath: string,
+  scoutReport: ScoutReport,
+  onProgress?: (message: string) => void,
+): Promise<FixerReport> {
   const resolvedPath = path.resolve(projectPath);
   const timestamp = new Date().toISOString();
   const reportPath = path.join(resolvedPath, "runs", `fixer-report-${timestamp.replace(/[:.]/g, "-")}.json`);
@@ -83,6 +87,7 @@ export async function runFixer(projectPath: string, scoutReport: ScoutReport): P
   if (!hasIssues) {
     await mkdir(path.dirname(reportPath), { recursive: true });
     await writeFile(reportPath, `${JSON.stringify(result, null, 2)}\n`, "utf8");
+    onProgress?.("No dependency changes are needed; Tirion was skipped.");
     return result;
   }
 
@@ -90,6 +95,7 @@ export async function runFixer(projectPath: string, scoutReport: ScoutReport): P
   const buildProvider = process.env.TIRION_BUILD_PROVIDER?.trim() || "google";
   const buildModel = process.env.TIRION_BUILD_MODEL?.trim() || "gemini-3.5-flash-lite";
   try {
+    onProgress?.("Preparing an isolated temporary workspace.");
     const tirion = await locateTirion();
     // Version reporting is optional; don't block a valid invocation if this check fails.
     try {
@@ -104,6 +110,10 @@ export async function runFixer(projectPath: string, scoutReport: ScoutReport): P
       filter: (source) => ![".git", "runs"].includes(path.basename(source)),
     });
     await configureScopedLifecycleAllowlist(isolatedWorkspace);
+    const manifestSnapshots = await preserveWorkspaceManifestSnapshots(
+      isolatedWorkspace,
+      path.join(temporaryRoot, "manifest-snapshots"),
+    );
     const inputPath = path.join(temporaryRoot, "scout-report.json");
     await writeFile(inputPath, JSON.stringify(scoutReport, null, 2), "utf8");
     const outdated = Object.entries(scoutReport.outdatedDependencies)
@@ -116,10 +126,11 @@ These commands must update BOTH package.json and package-lock.json. Do not edit 
 ${verifyCommands}
 On Windows, do NOT invoke npm.ps1 or run npm through PowerShell. Execute npm.cmd directly with an argument array, or use node.exe with the resolved npm-cli.js path. If your npm command fails or is blocked by PowerShell policy, report the exact failure and stop; DepGuard will perform a controlled fallback npm install in this same isolated workspace. Inspect package.json and package-lock.json and confirm both declare/resolve each package at exactly the Scout latest version. Never modify the original target project. Preserve project behavior. Report exact versions, commands, verification output, and concerns. Do not publish, push, or merge.`;
 
+    onProgress?.(`Starting Tirion Build with ${buildProvider}/${buildModel} (600-second worker timeout).`);
     let stdout = "";
     let exitCode = 0;
     try {
-      const response = await execFileAsync(tirion, [
+      const response = await runTirionStreaming(tirion, [
         "--cd", isolatedWorkspace,
         "--mode", "build",
         "--build-provider-profile", buildProvider,
@@ -127,13 +138,9 @@ On Windows, do NOT invoke npm.ps1 or run npm through PowerShell. Execute npm.cmd
         "--allow-network",
         "--prompt", prompt,
         "--timeout", "600",
-      ], {
-        cwd: isolatedWorkspace,
-        timeout: 610_000,
-        maxBuffer: 10 * 1024 * 1024,
-        windowsHide: true,
-      });
+      ], isolatedWorkspace, (line) => onProgress?.(line), 610_000);
       stdout = response.stdout;
+      exitCode = response.exitCode;
       result.tirionOutput = redactCredentials([response.stdout, response.stderr].filter(Boolean).join("\n"));
       result.tirionStatus = tirionOutputShowsCommandFailure(response.stdout, response.stderr) ? "failed" : "succeeded";
       if (result.tirionStatus === "failed") {
@@ -153,18 +160,35 @@ On Windows, do NOT invoke npm.ps1 or run npm through PowerShell. Execute npm.cmd
       }
     }
 
-    // Tirion may fail to synchronize npm's lockfile even after changing package.json.
-    // Reconcile in the isolated copy with the exact Scout version before verification.
-    const fallback = await runControlledFallback(isolatedWorkspace, scoutReport);
-    result.fallbackInstallStatus = fallback.installStatus;
-    result.fallbackExitCode = fallback.installStatus === "succeeded" ? 0 : 1;
-    if (fallback.installStatus === "failed") throw new Error(`Controlled fallback installation failed: ${fallback.error}`);
-    if (!fallback.verifiedVersions) {
-      result.verificationStatus = "failed";
-      throw new Error(fallback.error ?? "Dependency verification did not complete.");
+    // Tirion edits are untrusted until both JSON manifests parse. Repair any
+    // malformed file from the isolated pre-worker snapshot before npm runs.
+    await restoreInvalidWorkspaceManifests(isolatedWorkspace, manifestSnapshots);
+
+    // A clean Tirion result can complete without reinstalling. Tool errors or
+    // a strict version mismatch trigger the controlled exact-version fallback.
+    let verifiedVersions: FixerReport["verifiedVersions"];
+    if (result.tirionStatus === "succeeded") {
+      try {
+        verifiedVersions = await verifyDependencyUpdates(isolatedWorkspace, scoutReport);
+        result.verificationStatus = "succeeded";
+      } catch (error: unknown) {
+        result.verificationStatus = "failed";
+        onProgress?.(`Tirion's dependency update did not pass strict verification; fallback will run. ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
-    const verifiedVersions = fallback.verifiedVersions;
-    result.verificationStatus = "succeeded";
+    if (!verifiedVersions) {
+      onProgress?.("Running controlled exact-version npm fallback and strict manifest, lockfile, and installed-version checks.");
+      const fallback = await runControlledFallback(isolatedWorkspace, scoutReport);
+      result.fallbackInstallStatus = fallback.installStatus;
+      result.fallbackExitCode = fallback.installStatus === "succeeded" ? 0 : 1;
+      if (fallback.installStatus === "failed") throw new Error(`Controlled fallback installation failed: ${fallback.error}`);
+      if (!fallback.verifiedVersions) {
+        result.verificationStatus = "failed";
+        throw new Error(fallback.error ?? "Dependency verification did not complete.");
+      }
+      verifiedVersions = fallback.verifiedVersions;
+      result.verificationStatus = "succeeded";
+    }
     const validation = await validateAvailableScripts(isolatedWorkspace);
     const { tests, build } = validation;
     result.isolatedWorkspace = isolatedWorkspace;
@@ -172,10 +196,15 @@ On Windows, do NOT invoke npm.ps1 or run npm through PowerShell. Execute npm.cmd
     if (isValidationFailure(tests) || isValidationFailure(build)) {
       throw new Error(`Validation failed. tests=${tests}; build=${build}`);
     }
-    result.status = "completed";
-    result.reason = result.tirionStatus === "failed"
-      ? result.reason
-      : stdout.trim() || "Tirion completed in the temporary workspace.";
+    const completion = evaluateFixerCompletion({
+      tirionStatus: result.tirionStatus,
+      ...(result.fallbackInstallStatus ? { fallbackInstallStatus: result.fallbackInstallStatus } : {}),
+      ...(result.verificationStatus ? { verificationStatus: result.verificationStatus } : {}),
+      validationPassed: true,
+    });
+    result.status = completion.status;
+    onProgress?.("Dependency verification succeeded; available tests and build checks finished.");
+    result.reason = completion.reason || stdout.trim();
     result.isolatedWorkspace = isolatedWorkspace;
     result.tirionExitCode = exitCode;
     result.validation = validation;
@@ -183,6 +212,7 @@ On Windows, do NOT invoke npm.ps1 or run npm through PowerShell. Execute npm.cmd
   } catch (error: unknown) {
     result.status = "failed";
     result.reason = redactCredentials(error instanceof Error ? error.message : String(error));
+    onProgress?.(`Fixer failed: ${result.reason}`);
     if (temporaryRoot && !result.tirionOutput) {
       try {
         const files = await import("node:fs/promises");
@@ -204,6 +234,193 @@ On Windows, do NOT invoke npm.ps1 or run npm through PowerShell. Execute npm.cmd
   await writeFile(reportPath, `${JSON.stringify(result, null, 2)}\n`, "utf8");
   if (temporaryRoot) await rm(temporaryRoot, { recursive: true, force: true });
   return result;
+}
+
+export interface FixerCompletionInput {
+  tirionStatus: "succeeded" | "failed";
+  fallbackInstallStatus?: "succeeded" | "failed";
+  verificationStatus?: "succeeded" | "failed";
+  validationPassed: boolean;
+}
+
+export function evaluateFixerCompletion(input: FixerCompletionInput): {
+  status: "completed" | "failed";
+  reason: string;
+} {
+  if (input.fallbackInstallStatus === "failed") {
+    return { status: "failed", reason: "Controlled fallback installation failed." };
+  }
+  if (input.verificationStatus !== "succeeded") {
+    return { status: "failed", reason: "Strict dependency verification did not succeed." };
+  }
+  if (!input.validationPassed) {
+    return { status: "failed", reason: "Available tests or build validation failed." };
+  }
+  if (input.tirionStatus === "failed" && input.fallbackInstallStatus !== "succeeded") {
+    return { status: "failed", reason: "Tirion failed and controlled fallback did not succeed." };
+  }
+  if (input.tirionStatus === "failed") {
+    return {
+      status: "completed",
+      reason: "Tirion encountered tool errors, but controlled fallback installation and dependency verification succeeded.",
+    };
+  }
+  if (input.fallbackInstallStatus === "succeeded") {
+    return { status: "completed", reason: "Controlled fallback installation and dependency verification succeeded." };
+  }
+  return { status: "completed", reason: "Tirion completed and dependency verification succeeded." };
+}
+
+export interface TirionProcessResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+
+export interface WorkspaceManifestSnapshots {
+  packageJson: string;
+  packageLock?: string;
+  packageLockExisted: boolean;
+}
+
+function parseJsonObject(contents: string, fileLabel: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contents);
+  } catch (error: unknown) {
+    throw new Error(`${fileLabel} is invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`${fileLabel} must contain a JSON object.`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/** Save validated pre-Tirion copies inside the Fixer temporary root. */
+export async function preserveWorkspaceManifestSnapshots(
+  workspace: string,
+  snapshotDirectory: string,
+): Promise<WorkspaceManifestSnapshots> {
+  const packageJson = await readFile(path.join(workspace, "package.json"), "utf8");
+  parseJsonObject(packageJson, "package.json");
+  const lockPath = path.join(workspace, "package-lock.json");
+  let packageLock: string | undefined;
+  try {
+    packageLock = await readFile(lockPath, "utf8");
+    parseJsonObject(packageLock, "package-lock.json");
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  await mkdir(snapshotDirectory, { recursive: true });
+  await writeFile(path.join(snapshotDirectory, "package.json"), packageJson, "utf8");
+  if (packageLock !== undefined) await writeFile(path.join(snapshotDirectory, "package-lock.json"), packageLock, "utf8");
+  return {
+    packageJson,
+    ...(packageLock === undefined ? {} : { packageLock }),
+    packageLockExisted: packageLock !== undefined,
+  };
+}
+
+/** Restore only malformed manifests; preserve valid Tirion edits for fallback reconciliation. */
+export async function restoreInvalidWorkspaceManifests(
+  workspace: string,
+  snapshots: WorkspaceManifestSnapshots,
+): Promise<{ packageJsonRestored: boolean; packageLockRestored: boolean }> {
+  const packageJsonPath = path.join(workspace, "package.json");
+  let packageJsonRestored = false;
+  try {
+    parseJsonObject(await readFile(packageJsonPath, "utf8"), "package.json");
+  } catch {
+    await writeFile(`${packageJsonPath}.${process.pid}.restore`, snapshots.packageJson, "utf8");
+    await rename(`${packageJsonPath}.${process.pid}.restore`, packageJsonPath);
+    packageJsonRestored = true;
+  }
+
+  const lockPath = path.join(workspace, "package-lock.json");
+  let packageLockRestored = false;
+  try {
+    parseJsonObject(await readFile(lockPath, "utf8"), "package-lock.json");
+  } catch {
+    if (snapshots.packageLockExisted && snapshots.packageLock !== undefined) {
+      await writeFile(`${lockPath}.${process.pid}.restore`, snapshots.packageLock, "utf8");
+      await rename(`${lockPath}.${process.pid}.restore`, lockPath);
+    } else {
+      await rm(lockPath, { force: true });
+    }
+    packageLockRestored = true;
+  }
+  return { packageJsonRestored, packageLockRestored };
+}
+
+/** Stream Tirion's line output while retaining complete bounded diagnostics for the report. */
+export function runTirionStreaming(
+  command: string,
+  args: string[],
+  cwd: string,
+  onOutput: (line: string) => void,
+  timeoutMs = 610_000,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<TirionProcessResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, windowsHide: true, shell: false, env: npmChildEnvironment(env) });
+    let stdout = "";
+    let stderr = "";
+    let stdoutPending = "";
+    let stderrPending = "";
+    let timedOut = false;
+    let tooLarge = false;
+    let spawnError: Error | undefined;
+    const maxBuffer = 10 * 1024 * 1024;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, timeoutMs);
+    const emitLines = (stream: "stdout" | "stderr", chunk: string, final = false): void => {
+      const pending = stream === "stdout" ? stdoutPending : stderrPending;
+      const combined = pending + chunk;
+      const lines = combined.split(/\r?\n/);
+      const remainder = final ? "" : lines.pop() ?? "";
+      if (stream === "stdout") stdoutPending = remainder;
+      else stderrPending = remainder;
+      for (const line of lines) if (line) onOutput(redactCredentials(`Tirion ${stream}: ${line}`));
+      if (final && remainder) onOutput(redactCredentials(`Tirion ${stream}: ${remainder}`));
+    };
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
+      emitLines("stdout", chunk);
+      if (stdout.length + stderr.length > maxBuffer) {
+        tooLarge = true;
+        child.kill();
+      }
+    });
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+      emitLines("stderr", chunk);
+      if (stdout.length + stderr.length > maxBuffer) {
+        tooLarge = true;
+        child.kill();
+      }
+    });
+    child.once("error", (error) => { spawnError = error; });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      emitLines("stdout", "", true);
+      emitLines("stderr", "", true);
+      if (timedOut || tooLarge || spawnError || code !== 0) {
+        const error = new Error(timedOut ? `Tirion timed out after ${timeoutMs} ms.`
+          : tooLarge ? `Tirion output exceeded ${maxBuffer} bytes.`
+          : spawnError?.message ?? `Tirion exited with code ${String(code)}.`) as Error & {
+            stdout: string; stderr: string; code: number | string;
+          };
+        error.stdout = stdout;
+        error.stderr = stderr;
+        error.code = timedOut ? "ETIMEDOUT" : tooLarge ? "MAXBUFFER" : code ?? "SPAWN_ERROR";
+        reject(error);
+      } else resolve({ stdout, stderr, exitCode: code });
+    });
+  });
 }
 
 export async function verifyDependencyUpdates(
@@ -384,7 +601,9 @@ export async function runControlledFallback(
   verifier: (cwd: string, scoutReport: ScoutReport) => Promise<Record<string, { packageJson: string; lockfile: string; installed: string }>> = verifyDependencyUpdates,
 ): Promise<ControlledFallbackResult> {
   try {
+    await validateWorkspaceJsonBeforeInstall(workspace);
     await installExactUpdates(workspace, report, installer);
+    await validateWorkspaceJsonBeforeInstall(workspace);
   } catch (error: unknown) {
     return { installStatus: "failed", error: error instanceof Error ? error.message : String(error) };
   }
@@ -393,6 +612,15 @@ export async function runControlledFallback(
     return { installStatus: "succeeded", verifiedVersions };
   } catch (error: unknown) {
     return { installStatus: "succeeded", error: `Version verification failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+async function validateWorkspaceJsonBeforeInstall(workspace: string): Promise<void> {
+  parseJsonObject(await readFile(path.join(workspace, "package.json"), "utf8"), "package.json");
+  try {
+    parseJsonObject(await readFile(path.join(workspace, "package-lock.json"), "utf8"), "package-lock.json");
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
 

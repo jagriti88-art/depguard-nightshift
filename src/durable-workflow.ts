@@ -19,13 +19,14 @@ interface DurableSnapshot {
 }
 
 export interface WorkflowOperations {
-  scan: (projectPath: string) => Promise<ScoutReport>;
-  fix: (projectPath: string, report: ScoutReport) => Promise<FixerReport>;
+  scan: (projectPath: string, onProgress?: (message: string) => void) => Promise<ScoutReport>;
+  fix: (projectPath: string, report: ScoutReport, onProgress?: (message: string) => void) => Promise<FixerReport>;
 }
 
 export interface WorkflowFaultInjection {
   /** Test-only hard exit after the Scout checkpoint has been durably written. */
   readonly simulateCrashAfterScout?: boolean;
+  readonly onProgress?: (message: string) => void;
 }
 
 function validSnapshot(value: unknown): value is DurableSnapshot {
@@ -53,7 +54,20 @@ async function loadLastSnapshot(checkpointFile: string, eventsFile: string, work
       } catch { /* skip incomplete or corrupt event lines */ }
     }
   } catch { /* first run */ }
-  return candidates.reverse().find((entry) => entry.workflowId === workflowId && entry.projectPath === projectPath);
+  const scoped = candidates.filter((entry) => entry.workflowId === workflowId && entry.projectPath === projectPath);
+  const latest = scoped.at(-1);
+  if (latest?.results.fixer?.status === "failed" && latest.completedStepIds.includes("fixer")) {
+    // A failed Fixer report is a completed tool invocation, but not completed
+    // maintenance. Resume from the durable Scout checkpoint so the scan is
+    // reused and Fixer gets another controlled attempt.
+    const retryCheckpoint = [...scoped].reverse().find((entry) =>
+      entry.completedStepIds.includes("scout")
+      && !entry.completedStepIds.includes("fixer")
+      && entry.results.scout !== undefined,
+    );
+    if (retryCheckpoint) return retryCheckpoint;
+  }
+  return latest;
 }
 
 export async function runCheckpointedDepGuard(
@@ -68,16 +82,21 @@ export async function runCheckpointedDepGuard(
   const workflowId = "depguard-maintenance-v1";
   const recovered = await loadLastSnapshot(checkpointFile, eventsFile, workflowId, resolvedProject);
   let results: DepGuardWorkflowResults = recovered?.results ?? {};
+  const progress = faultInjection.onProgress;
+  if (recovered?.completedStepIds.includes("scout")) progress?.("Omega resumed from checkpoint; Scout is already complete and will be skipped.");
+  if (recovered?.completedStepIds.includes("fixer")) progress?.("Omega resumed from checkpoint; Fixer is already complete and will be skipped.");
   const scoutTool: ToolDefinition = {
     name: "depguard_scout",
     description: "Run the read-only dependency scan for the target project.",
     inputSchema: { type: "object", properties: { projectPath: { type: "string" } }, required: ["projectPath"] },
     annotations: { readOnly: true, idempotent: true },
     execute: async (input) => {
-      const report = await operations.scan(String(input.projectPath));
+      progress?.("Scout started.");
+      const report = await operations.scan(String(input.projectPath), (message) => progress?.(`Scout: ${message}`));
       results = { ...results, scout: report };
       await mkdir(path.join(resolvedProject, "runs"), { recursive: true });
       await writeFile(path.join(resolvedProject, "runs", "scout-report.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+      progress?.(`Scout completed: ${Object.keys(report.outdatedDependencies).length} outdated package(s), ${report.vulnerabilityCounts.total ?? 0} vulnerability(ies).`);
       return report as unknown as JsonValue;
     },
   };
@@ -87,9 +106,11 @@ export async function runCheckpointedDepGuard(
     inputSchema: { type: "object", properties: { projectPath: { type: "string" } }, required: ["projectPath"] },
     annotations: { idempotent: true },
     execute: async (input) => {
+      progress?.("Fixer started in an isolated temporary workspace.");
       const report = JSON.parse(await readFile(path.join(resolvedProject, "runs", "scout-report.json"), "utf8")) as ScoutReport;
-      const fixed = await operations.fix(String(input.projectPath), report);
+      const fixed = await operations.fix(String(input.projectPath), report, (message) => progress?.(`Fixer: ${message}`));
       results = { ...results, fixer: fixed };
+      progress?.(`Fixer ${fixed.status}: ${fixed.reason}`);
       return fixed as unknown as JsonValue;
     },
   };
@@ -110,6 +131,7 @@ export async function runCheckpointedDepGuard(
     const temporary = `${checkpointFile}.${process.pid}.tmp`;
     await writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
     await rename(temporary, checkpointFile);
+    progress?.(`Omega checkpoint persisted (${ids.join(", ")}).`);
     if (faultInjection.simulateCrashAfterScout && ids.includes("scout") && !ids.includes("fixer")) {
       // Both the append-only event and atomic checkpoint replacement have completed.
       process.exit(86);

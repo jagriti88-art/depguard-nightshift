@@ -49,7 +49,7 @@ if (watch) {
         const result = await runCheckpointedDepGuard(projectPath, cycleDirectory, {
           scan: scanDependencies,
           fix: runFixer,
-        });
+        }, { onProgress: (message) => console.log(`[${new Date().toISOString()}] ${message}`) });
         if (!result.scout) throw new Error("Cycle workflow did not produce a Scout report.");
         if (!result.fixer) throw new Error("Cycle workflow did not produce a Fixer report.");
         if (result.fixer.status === "failed") throw new Error(`Fixer failed: ${result.fixer.reason}`);
@@ -69,7 +69,10 @@ if (watch) {
 const workflowResults = await runCheckpointedDepGuard(projectPath, path.join(projectPath, "runs"), {
   scan: scanDependencies,
   fix: runFixer,
-}, { simulateCrashAfterScout });
+}, {
+  simulateCrashAfterScout,
+  onProgress: (message) => console.log(`[${new Date().toISOString()}] ${message}`),
+});
 const scoutReport = workflowResults.scout;
 if (!scoutReport) throw new Error("Checkpointed workflow completed without a Scout report.");
 const reportPath = path.join(projectPath, "runs", "scout-report.json");
