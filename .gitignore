@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+
+# Generated test compilation artifacts
+test/*.js
+test/*.js.map
+test/*.d.ts
+test/*.d.ts.map
