@@ -286,7 +286,11 @@ export async function configureScopedLifecycleAllowlist(workspace: string, userA
   }
   const npmrcPath = path.join(workspace, ".npmrc");
   const existingNpmrc = await readFile(npmrcPath, "utf8").catch(() => "");
-  const npmrcValue = existingNpmrc.match(/^\s*allow-scripts\s*=\s*(.*?)\s*$/mi)?.[1] ?? "";
+  const npmrcLine = existingNpmrc.split(/\r?\n/).find((line) => {
+    const separator = line.indexOf("=");
+    return separator >= 0 && line.slice(0, separator).trim().toLowerCase() === "allow-scripts";
+  });
+  const npmrcValue = npmrcLine?.slice(npmrcLine.indexOf("=") + 1).trim() ?? "";
   const projectAllowed = parseAllowlist(npmrcValue);
   const manifestPath = path.join(workspace, "package.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
